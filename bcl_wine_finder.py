@@ -115,10 +115,32 @@ def number(value):
         return None
 
 
+PRICE_BANDS = [
+    ('Up to $10', 0, 10),
+    ('$10.01 to $15', 10, 15),
+    ('$15.01 to $20', 15, 20),
+    ('$20.01 to $25', 20, 25),
+    ('$25.01 to $30', 25, 30),
+    ('$30.01 to $40', 30, 40),
+    ('$40.01 to $50', 40, 50),
+    ('$50.01 to $75', 50, 75),
+    ('$75.01 to $100', 75, 100),
+    ('Over $100', 100, float('inf')),
+]
+PRICE_LABELS = [name for name, _, _ in PRICE_BANDS]
+
+
+def price_band(price):
+    for name, low, high in PRICE_BANDS:
+        if low <= price <= high if low == 0 else low < price <= high:
+            return name
+    return None
+
+
 with st.sidebar:
     st.header('Your filters')
-    bands = st.multiselect('Price bands (CAD)', ['Up to $20', '$20.01 to $30'],
-                           default=['Up to $20', '$20.01 to $30'])
+    bands = st.multiselect('Price bands (CAD)', PRICE_LABELS,
+                           default=PRICE_LABELS[:5])
     min_votes = st.number_input('More than this many customer ratings', 0, 100000, 40, step=10)
     min_rating = st.slider('Minimum average customer rating', 0.0, 5.0, 3.7, 0.1)
     min_stock = st.number_input('Minimum bottles at Tsawwassen', 1, 1000, 1)
@@ -146,11 +168,19 @@ if st.button('Find wines', type='primary'):
                     votes = 0
                 if price is None or rating is None or votes <= min_votes or rating < min_rating:
                     continue
-                band = 'Up to $20' if price <= 20 else '$20.01 to $30' if price <= 30 else None
+                band = price_band(price)
                 if band not in bands:
                     continue
                 sku = str(item.get('sku') or '')
+                variety = item.get('redVarietal') or item.get('grapeType') or 'Unspecified'
+                region = item.get('region') or (item.get('subCategory') or {}).get('description') or 'Unspecified'
+                subregion = item.get('subRegion')
+                if subregion and str(subregion).strip().lower() not in ('other', 'none', 'null'):
+                    region = f'{region} / {subregion}'
+                sweetness_code = str(item.get('sweetness') or '').zfill(2)
+                sweetness = '00 - Dry' if sweetness_code == '00' else (sweetness_code or 'Unspecified')
                 matches.append({'Wine': item.get('name') or sku, 'SKU': sku,
+                                'Type': f'Red Wine - {variety}', 'Region': region, 'Sweetness': sweetness,
                                 'Price': price, 'Price band': band,
                                 'Rating': round(rating, 1), 'Number of ratings': votes,
                                 'Photo': str(item.get('image') or '').replace('http://', 'https://', 1),
@@ -193,10 +223,10 @@ if 'wine_data' in st.session_state:
         else:
             st.download_button('⬇ Download displayed wines (CSV)', shown.to_csv(index=False).encode('utf-8'),
                                'tsawwassen_red_wines.csv', 'text/csv')
-            group_options = ['Both price bands'] + [b for b in ['Up to $20', '$20.01 to $30']
-                                                       if b in shown['Price band'].values]
-            group = st.radio('Browse by price', group_options, horizontal=True)
-            if group != 'Both price bands':
+            group_options = ['All selected price bands'] + [b for b in PRICE_LABELS
+                                                              if b in shown['Price band'].values]
+            group = st.selectbox('Browse by price', group_options)
+            if group != 'All selected price bands':
                 shown = shown[shown['Price band'] == group]
             st.caption(f'Showing {len(shown)} matching wines, sorted by highest rating. Scroll inside the table to browse.')
             # Fetch thumbnails concurrently, while preserving original row order.
@@ -216,12 +246,15 @@ if 'wine_data' in st.session_state:
             table['Photo'] = table['Photo'].map(image_map)
             table['Tsawwassen bottles'] = pd.to_numeric(table['Tsawwassen bottles'], errors='coerce')
             st.dataframe(
-                table[['Photo', 'Wine', 'Price band', 'Price', 'Rating', 'Number of ratings',
+                table[['Photo', 'Wine', 'Type', 'Region', 'Sweetness', 'Price band', 'Price', 'Rating', 'Number of ratings',
                        'Tsawwassen bottles', 'Stock status', 'Product link']],
                 hide_index=True, use_container_width=True, height=750,
                 column_config={
                     'Photo': st.column_config.ImageColumn('Bottle', width='small'),
                     'Wine': st.column_config.TextColumn('Wine', width='large'),
+                    'Type': st.column_config.TextColumn('Type', width='medium'),
+                    'Region': st.column_config.TextColumn('Region', width='medium'),
+                    'Sweetness': st.column_config.TextColumn('Sweetness', width='small'),
                     'Price band': st.column_config.TextColumn('Price band', width='small'),
                     'Price': st.column_config.NumberColumn('Price (CAD)', format='$%.2f'),
                     'Rating': st.column_config.NumberColumn('Rating', format='%.1f'),

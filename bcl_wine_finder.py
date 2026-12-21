@@ -1,241 +1,180 @@
-"""BCLIQUOR wine finder. Browser automation is best-effort, not an inventory guarantee."""
-import re
-import subprocess
-import sys
-from urllib.parse import urljoin
-
+"""Independent BCLIQUOR red wine finder using the website's public JSON responses."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+import math
+import requests
 import pandas as pd
 import streamlit as st
-from playwright.sync_api import sync_playwright
 
 BASE = 'https://www.bcliquorstores.com'
-CATALOG = BASE + '/product-catalogue'
-STORE_NAME = 'TSAWWASSEN'
+BROWSE = BASE + '/ajax/browse'
+INVENTORY = BASE + '/ajax/get-product-inventory'
+STORE = '98'
+HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
+           'Accept': 'application/json, text/javascript, */*; q=0.01',
+           'Referer': BASE + '/product-catalogue?category=wine&type=red%20wine'}
 
 st.set_page_config(page_title='Tsawwassen Red Wine Finder', layout='wide')
 st.title('🍷 Tsawwassen Red Wine Finder')
-st.caption('Red wines • BCLIQUOR customer ratings • Tsawwassen Store #98')
+st.caption('BCLIQUOR red wines | Store #98, Tsawwassen | Live website data')
 
 
-def launch_browser(playwright):
-    opts = {'headless': True, 'args': ['--no-sandbox', '--disable-dev-shm-usage']}
+def request_json(url, params):
+    response = requests.get(url, params=params, headers=HEADERS, timeout=22)
+    response.raise_for_status()
+    return response.json()
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_catalogue():
+    """Retrieve all pages of red wine products; fail rather than return a partial catalogue."""
+    page_size = 24  # Known working value from BCLIQUOR's own request.
+    base_params = {'type': 'red wine', 'category': 'wine', 'sort': 'name.raw:asc', 'size': page_size}
+    first = request_json(BROWSE, {**base_params, 'page': 1})
+    total = int(first.get('hits', {}).get('total', 0))
+    first_hits = first.get('hits', {}).get('hits', [])
+    if not total or not first_hits:
+        raise RuntimeError('Catalogue returned no product hits. The API format may have changed.')
+    # If the site uses a different paging convention, repeated SKUs will be caught below.
+    pages = math.ceil(total / page_size)
+    if pages > 150:
+        raise RuntimeError(f'Unexpectedly large page count: {pages}. Stopping for safety.')
+    all_hits = list(first_hits)
+    if pages > 1:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            jobs = {pool.submit(request_json, BROWSE, {**base_params, 'page': i}): i
+                    for i in range(2, pages + 1)}
+            page_results = {}
+            for future in as_completed(jobs):
+                i = jobs[future]
+                page_results[i] = future.result().get('hits', {}).get('hits', [])
+        for i in range(2, pages + 1):
+            all_hits.extend(page_results[i])
+    products = {}
+    for hit in all_hits:
+        source = hit.get('_source') or {}
+        sku = str(source.get('sku') or hit.get('_id') or '')
+        if sku and source.get('productType') == 'Red Wine':
+            products[sku] = source
+    if len(products) < total * 0.90:
+        raise RuntimeError(f'Catalogue incomplete: {len(products)} unique red wines out of {total} expected. '
+                           'Pagination or server response may have changed; please try again later.')
+    return list(products.values()), total
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_stock(sku):
+    """Return (quantity, status); missing store row is not interpreted as zero stock."""
     try:
-        return playwright.chromium.launch(**opts)
-    except Exception as original:
-        with st.spinner('Preparing Chromium on the server...'):
-            installed = subprocess.run([sys.executable, '-m', 'playwright', 'install', 'chromium'],
-                                       capture_output=True, text=True, timeout=180)
-        if installed.returncode:
-            raise RuntimeError('Chromium could not be installed: ' + installed.stderr[-900:]) from original
-        return playwright.chromium.launch(**opts)
+        records = request_json(INVENTORY, {'sku': sku})
+        if not isinstance(records, list):
+            return None, 'Unverified (unexpected response)'
+        for record in records:
+            if str(record.get('storeNumber')) == STORE:
+                inv = record.get('inventory') or {}
+                available = inv.get('available')
+                if available is None:
+                    return None, 'Unverified (missing quantity)'
+                quantity = int(available)
+                return quantity, 'In stock' if quantity > 0 else 'Out of stock'
+        return None, 'Unverified (Store #98 not listed)'
+    except Exception as error:
+        return None, f'Unverified ({type(error).__name__})'
 
 
-def ids_from_html(html):
-    return list(dict.fromkeys(re.findall(r'/product/(\d{3,9})(?!\d)', html.replace('\\/', '/'))))
-
-
-def extract_image(page):
-    # Prefer product-specific metadata over site logos or decorative images.
-    for selector in ['meta[property="og:image"]', 'meta[name="twitter:image"]']:
-        loc = page.locator(selector).first
-        if loc.count():
-            val = loc.get_attribute('content')
-            if val and not any(s in val.lower() for s in ['logo', 'placeholder', 'default']):
-                return urljoin(BASE, val)
-    for selector in ['img[src*="product"]', 'img[src*="bottle"]', 'img[src*="sku"]',
-                     'img[data-src*="product"]']:
-        loc = page.locator(selector).first
-        if loc.count():
-            val = loc.get_attribute('src') or loc.get_attribute('data-src')
-            if val and not val.startswith('data:'):
-                return urljoin(BASE, val)
-    return ''
-
-
-def parse_product(page, sku):
-    url = f'{BASE}/product/{sku}'
-    page.goto(url, wait_until='domcontentloaded', timeout=30000)
-    page.wait_for_timeout(550)
-    text = page.locator('body').inner_text(timeout=12000)
-    heading = page.locator('h1').first
-    title = heading.inner_text(timeout=3000).strip() if heading.count() else sku
-    ratings = re.search(r'([0-5](?:\.\d+)?)\s+from\s+([\d,]+)\s+ratings?', text, re.I)
-    price = re.search(r'\$\s*(\d+\.\d{2})', text)
-    return {'Wine': title, 'SKU': sku, 'Price': float(price.group(1)) if price else None,
-            'Rating': float(ratings.group(1)) if ratings else None,
-            'Number of ratings': int(ratings.group(2).replace(',', '')) if ratings else 0,
-            'Photo': extract_image(page), 'Tsawwassen bottles': None,
-            'Stock status': 'Unverified', 'Product link': url}
-
-
-def check_stock(page, sku):
-    """Read store-specific stock only when clearly associated with TSAWWASSEN.
-
-    Never infer stock from the total stores available or a nearby store.
-    """
-    page.goto(f'{BASE}/product/{sku}', wait_until='domcontentloaded', timeout=30000)
-    page.wait_for_timeout(500)
-    trigger = page.get_by_text('Where to Buy', exact=False).filter(visible=True).first
-    if not trigger.count():
-        return None, 'Unverified (Where to Buy unavailable)'
-    trigger.click(timeout=6000)
-    page.wait_for_timeout(800)
-    dialog = page.get_by_role('dialog').first
-    scope = dialog if dialog.count() and dialog.is_visible() else page
-    # Try a location search, as demonstrated by the website's Where to Buy modal.
-    fields = scope.locator('input:visible')
-    selected = False
-    for i in range(min(fields.count(), 8)):
-        field = fields.nth(i)
-        try:
-            typ = (field.get_attribute('type') or '').lower()
-            if typ in ('hidden', 'checkbox', 'radio'):
-                continue
-            field.fill('Tsawwassen', timeout=1800)
-            page.wait_for_timeout(900)
-            # Autocomplete must select the actual Store #98, not just typed text.
-            options = page.get_by_text(re.compile(r'TSAWWASSEN\s*-\s*1319', re.I))
-            if options.count():
-                options.last.click(timeout=3000)
-                selected = True
-                break
-            field.press('Enter', timeout=1500)
-            page.wait_for_timeout(700)
-            if 'TSAWWASSEN - 1319' in scope.inner_text(timeout=3000).upper():
-                selected = True
-                break
-        except Exception:
-            continue
-    if not selected:
-        return None, 'Unverified (store selection failed)'
-    page.wait_for_timeout(1000)
-    content = scope.inner_text(timeout=6000)
-    # Match the stock quantity in the Tsawwassen store card only.
-    match = re.search(r'\bTSAWWASSEN\b(?:(?!\bOCEAN PARK\b|\bSURREY\b|\bDELTA\s+CENTRE\b).){0,400}?\b(\d+)\s+IN STOCK\b',
-                      content, re.I | re.S)
-    if match:
-        quantity = int(match.group(1))
-        return quantity, 'In stock' if quantity > 0 else 'Out of stock'
-    # Some products may explicitly list no stock.
-    if re.search(r'\bTSAWWASSEN\b.{0,220}\bOUT OF STOCK\b', content, re.I | re.S):
-        return 0, 'Out of stock'
-    return None, 'Unverified (no Tsawwassen quantity found)'
+def as_float(value):
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return None
 
 
 with st.sidebar:
-    st.header('Filters')
+    st.header('Your filters')
     bands = st.multiselect('Price bands (CAD)', ['Up to $20', '$20.01 to $30'],
                            default=['Up to $20', '$20.01 to $30'])
-    minimum = st.number_input('More than this many ratings', 0, 100000, 40, step=10)
-    stars = st.slider('Minimum average rating', 0.0, 5.0, 3.7, 0.1)
-    pages_to_scan = st.number_input('Catalogue pages to scan', 1, 100, 2)
-    verify = st.checkbox('Check Tsawwassen inventory', value=True)
-    min_bottles = st.number_input('Minimum bottles in stock', 1, 1000, 1, disabled=not verify)
-    only_confirmed = st.checkbox('Show only confirmed in stock', value=True, disabled=not verify)
-    st.caption('Start with 2 pages to test. More pages will take longer.')
+    min_votes = st.number_input('More than this many customer ratings', min_value=0,
+                                max_value=100000, value=40, step=10)
+    min_stars = st.slider('Minimum average customer rating', 0.0, 5.0, 3.7, 0.1)
+    min_bottles = st.number_input('Minimum bottles at Tsawwassen', 1, 1000, 1)
+    confirmed_only = st.checkbox('Only show confirmed Tsawwassen stock', value=True)
+    st.caption('Catalogue cached for 30 minutes; store quantities cached for 5 minutes. '
+               'Click Clear data cache to force a fresh lookup.')
+    if st.button('Clear data cache'):
+        fetch_catalogue.clear()
+        fetch_stock.clear()
+        st.success('Cached wine and stock data cleared.')
 
 if st.button('Find wines', type='primary'):
     if not bands:
         st.warning('Choose at least one price band.')
         st.stop()
-    progress = st.progress(0, text='Opening browser')
-    diagnostics, results, skus = [], [], []
     try:
-        with sync_playwright() as playwright:
-            browser = launch_browser(playwright)
+        with st.spinner('Retrieving the full BCLIQUOR red wine catalogue...'):
+            products, total = fetch_catalogue()
+    except Exception as error:
+        st.error(f'Could not retrieve a complete catalogue: {error}')
+        st.stop()
+    candidates = []
+    for product in products:
+        price = as_float(product.get('currentPrice'))
+        rating = as_float(product.get('consumerRating'))
+        votes = product.get('votes')
+        try:
+            votes = int(votes)
+        except (ValueError, TypeError):
+            votes = 0
+        if price is None or rating is None:
+            continue
+        if not ((price <= 20 and 'Up to $20' in bands) or
+                (20 < price <= 30 and '$20.01 to $30' in bands)):
+            continue
+        if votes <= min_votes or rating < min_stars:
+            continue
+        sku = str(product.get('sku', ''))
+        photo = str(product.get('image') or '').replace('http://', 'https://', 1)
+        candidates.append({'Photo': photo, 'Wine': product.get('name', sku),
+                           'Price band': 'Up to $20' if price <= 20 else '$20.01 to $30',
+                           'Price': price, 'Rating': round(rating, 1), 'Number of ratings': votes,
+                           'SKU': sku, 'Tsawwassen bottles': None,
+                           'Stock status': 'Unverified', 'Product link': BASE + '/product/' + sku})
+    if not candidates:
+        st.info(f'No wines meet those price and rating criteria among {len(products)} catalogue items.')
+        st.stop()
+    bar = st.progress(0, text='Checking Store #98 inventory')
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(fetch_stock, row['SKU']): row for row in candidates}
+        for index, future in enumerate(as_completed(futures), 1):
+            row = futures[future]
             try:
-                context = browser.new_context(viewport={'width': 1366, 'height': 900},
-                                              locale='en-CA',
-                                              user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                                                         'AppleWebKit/537.36 Chrome/131.0 Safari/537.36')
-                tab = context.new_page()
-                for i in range(1, int(pages_to_scan) + 1):
-                    url = CATALOG + f'?category=wine&type=red%20wine&sort=name.raw:asc&page={i}'
-                    response = tab.goto(url, wait_until='domcontentloaded', timeout=45000)
-                    try:
-                        tab.wait_for_load_state('networkidle', timeout=12000)
-                    except Exception:
-                        pass
-                    tab.wait_for_timeout(1600)
-                    found = ids_from_html(tab.content())
-                    if not found:
-                        tab.mouse.wheel(0, 1200)
-                        tab.wait_for_timeout(1200)
-                        found = ids_from_html(tab.content())
-                    diagnostics.append(f'Catalogue page {i}: HTTP {response.status if response else "?"}, '
-                                       f'{len(found)} product links')
-                    skus.extend(found)
-                    progress.progress(0.15 * i / int(pages_to_scan), text=f'Catalogue page {i}')
-                    if not found:
-                        break
-                skus = list(dict.fromkeys(skus))
-                for index, sku in enumerate(skus, 1):
-                    try:
-                        row = parse_product(tab, sku)
-                        price = row['Price']
-                        if (price is not None and
-                            ((price <= 20 and 'Up to $20' in bands) or
-                             (20 < price <= 30 and '$20.01 to $30' in bands)) and
-                            row['Rating'] is not None and row['Rating'] >= stars and
-                            row['Number of ratings'] > minimum):
-                            results.append(row)
-                    except Exception as exc:
-                        if len(diagnostics) < 12:
-                            diagnostics.append(f'Product {sku}: {type(exc).__name__}: {exc}')
-                    progress.progress(0.15 + 0.55 * index / max(len(skus), 1),
-                                      text=f'Reading ratings {index}/{len(skus)}')
-                # Only check inventory for wines already matching price and ratings.
-                if verify:
-                    for index, row in enumerate(results, 1):
-                        try:
-                            count, status = check_stock(tab, row['SKU'])
-                            row['Tsawwassen bottles'] = count
-                            row['Stock status'] = status
-                        except Exception as exc:
-                            row['Stock status'] = 'Unverified (lookup error)'
-                            if len(diagnostics) < 15:
-                                diagnostics.append(f'Inventory {row["SKU"]}: {type(exc).__name__}: {exc}')
-                        progress.progress(0.70 + 0.30 * index / max(len(results), 1),
-                                          text=f'Checking Tsawwassen {index}/{len(results)}')
-                context.close()
-            finally:
-                browser.close()
-    except Exception as exc:
-        st.error(f'Browser automation failed: {type(exc).__name__}: {exc}')
-    finally:
-        progress.empty()
-
-    if results:
-        df = pd.DataFrame(results)
-        df['Price band'] = df['Price'].apply(lambda x: 'Up to $20' if x <= 20 else '$20.01 to $30')
-        confirmed = df['Tsawwassen bottles'].fillna(0) >= min_bottles if verify else pd.Series(False, index=df.index)
-        shown = df[confirmed].copy() if verify and only_confirmed else df.copy()
-        shown = shown.sort_values(['Rating', 'Number of ratings'], ascending=[False, False])
-        st.write(f'**{len(df)} wines** meet price/rating filters; '
-                 f'**{int(confirmed.sum())} confirmed** with at least {min_bottles} bottle(s) at Tsawwassen.'
-                 if verify else f'**{len(df)} wines** meet price/rating filters; inventory not checked.')
-        if shown.empty:
-            st.warning('No confirmed inventory was found. This may mean the store lookup failed, '
-                       'not that Tsawwassen has no stock. Uncheck "Show only confirmed in stock" '
-                       'to see the qualifying wines and their verification status.')
-        else:
-            st.dataframe(shown[['Photo', 'Wine', 'Price band', 'Price', 'Rating', 'Number of ratings',
-                                'Tsawwassen bottles', 'Stock status', 'Product link']],
-                         hide_index=True, use_container_width=True,
-                         column_config={
-                             'Photo': st.column_config.ImageColumn('Bottle photo', width='small'),
-                             'Product link': st.column_config.LinkColumn('BCLIQUOR product'),
-                             'Price': st.column_config.NumberColumn('Price (CAD)', format='$%.2f'),
-                             'Tsawwassen bottles': st.column_config.NumberColumn('Bottles', format='%d'),
-                         })
-            st.download_button('Download displayed wines as CSV', shown.to_csv(index=False).encode('utf-8'),
-                               'tsawwassen_red_wines.csv', 'text/csv')
-        if verify:
-            with st.expander('Inventory verification details'):
-                st.dataframe(df[['Wine', 'Tsawwassen bottles', 'Stock status']], hide_index=True)
+                row['Tsawwassen bottles'], row['Stock status'] = future.result()
+            except Exception as error:
+                row['Stock status'] = f'Unverified ({type(error).__name__})'
+            bar.progress(index / len(futures), text=f'Checking Tsawwassen inventory {index}/{len(futures)}')
+    bar.empty()
+    df = pd.DataFrame(candidates)
+    stock = df['Tsawwassen bottles'].apply(lambda n: n is not None and n >= min_bottles)
+    shown = df[stock].copy() if confirmed_only else df.copy()
+    shown = shown.sort_values(['Rating', 'Number of ratings'], ascending=[False, False])
+    st.success(f'Checked {len(products):,} red wines (catalogue total: {total:,}). '
+               f'{len(df)} meet price/rating filters; {int(stock.sum())} have confirmed '
+               f'Tsawwassen stock of at least {min_bottles} bottle(s).')
+    if shown.empty:
+        st.warning('No confirmed matches to display. Uncheck the confirmed-stock filter '
+                   'to see any unverified wines. Missing store data is not proof of zero stock.')
     else:
-        st.warning(f'No qualifying wines found among {len(skus)} product links scanned.')
-    with st.expander('Technical diagnostics', expanded=not bool(results)):
-        st.code('\n'.join(diagnostics) or 'No diagnostics recorded.', language='text')
+        st.dataframe(shown[['Photo', 'Wine', 'Price band', 'Price', 'Rating', 'Number of ratings',
+                            'Tsawwassen bottles', 'Stock status', 'Product link']],
+                     hide_index=True, use_container_width=True,
+                     column_config={'Photo': st.column_config.ImageColumn('Bottle photo', width='small'),
+                                    'Price': st.column_config.NumberColumn('Price (CAD)', format='$%.2f'),
+                                    'Product link': st.column_config.LinkColumn('Product'),
+                                    'Tsawwassen bottles': st.column_config.NumberColumn('Bottles', format='%d')})
+        st.download_button('Download displayed list (CSV)', shown.to_csv(index=False).encode('utf-8'),
+                           'tsawwassen_red_wines.csv', 'text/csv')
+    with st.expander('Inventory verification details'):
+        st.dataframe(df[['Wine', 'SKU', 'Tsawwassen bottles', 'Stock status']], hide_index=True)
+    st.caption('Search completed at ' + datetime.now().strftime('%Y-%m-%d %H:%M') +
+               ' server time. Prices exclude taxes/deposits. Call the store to confirm stock before travelling.')
 
-st.caption('Independent prototype. Inventory may change. BCLIQUOR recommends calling the store to confirm stock.')
+st.caption('Independent personal tool, not affiliated with BCLIQUOR. Public website interfaces may change.')

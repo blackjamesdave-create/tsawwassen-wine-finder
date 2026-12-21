@@ -1,273 +1,199 @@
-"""Tsawwassen wine finder: compact, scrollable table using public JSON data."""
-import math
+"""Tsawwassen wine finder: fast catalogue and inventory, compact filterable table."""
 import base64
+import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
-import requests
+
 import pandas as pd
+import requests
 import streamlit as st
 
 BASE = 'https://www.bcliquorstores.com'
-BROWSE = BASE + '/ajax/browse'
-INVENTORY = BASE + '/ajax/get-product-inventory'
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
-    'Accept': 'application/json, text/javascript, */*; q=0.01',
-    'Referer': BASE + '/product-catalogue?category=wine&type=red%20wine',
-}
+HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36', 'Accept': '*/*', 'Referer': BASE + '/product-catalogue?category=wine&type=red%20wine'}
+BANDS = [('Up to $10', 0, 10), ('$10.01 to $15', 10, 15), ('$15.01 to $20', 15, 20), ('$20.01 to $25', 20, 25), ('$25.01 to $30', 25, 30), ('$30.01 to $40', 30, 40), ('$40.01 to $50', 40, 50), ('$50.01 to $75', 50, 75), ('$75.01 to $100', 75, 100), ('Over $100', 100, float('inf'))]
+LABELS = [x[0] for x in BANDS]
 
 st.set_page_config(page_title='Tsawwassen Red Wine Finder', page_icon='🍷', layout='wide')
 st.title('🍷 Tsawwassen Red Wine Finder')
 st.caption('BCLIQUOR red wines | Tsawwassen Store #98 | Prices in CAD')
 
-
-def get_json(url, params):
-    response = requests.get(url, params=params, headers=HEADERS, timeout=25)
-    response.raise_for_status()
-    return response.json()
-
+def get_json(path, params):
+    r = requests.get(BASE + path, params=params, headers=HEADERS, timeout=25)
+    r.raise_for_status()
+    return r.json()
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_catalogue():
-    size = 24
-    params = {'type': 'red wine', 'category': 'wine', 'sort': 'name.raw:asc', 'size': size}
-    first = get_json(BROWSE, {**params, 'page': 1})
+def catalogue():
+    params = {'type': 'red wine', 'category': 'wine', 'sort': 'name.raw:asc', 'size': 24}
+    first = get_json('/ajax/browse', {**params, 'page': 1})
     total = int(first.get('hits', {}).get('total', 0))
-    hits = first.get('hits', {}).get('hits', [])
-    if total <= 0 or not hits:
-        raise RuntimeError('No catalogue products returned.')
-    page_count = math.ceil(total / size)
-    if page_count > 150:
-        raise RuntimeError('Unexpected catalogue size; stopping for safety.')
-    if page_count > 1:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            jobs = {pool.submit(get_json, BROWSE, {**params, 'page': page}): page
-                    for page in range(2, page_count + 1)}
-            batches = {}
-            for job in as_completed(jobs):
-                batches[jobs[job]] = job.result().get('hits', {}).get('hits', [])
-        for page in range(2, page_count + 1):
-            hits.extend(batches[page])
-    products = {}
+    hits = list(first.get('hits', {}).get('hits', []))
+    if not hits or total <= 0:
+        raise ValueError('BCLIQUOR catalogue returned no products')
+    pages = math.ceil(total / 24)
+    if pages > 150:
+        raise ValueError('Unexpected catalogue size')
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {pool.submit(get_json, '/ajax/browse', {**params, 'page': p}): p for p in range(2, pages + 1)}
+        batches = {futures[f]: f.result().get('hits', {}).get('hits', []) for f in as_completed(futures)}
+    for p in range(2, pages + 1):
+        hits.extend(batches[p])
+    unique = {}
     for hit in hits:
         item = hit.get('_source') or {}
         sku = str(item.get('sku') or hit.get('_id') or '')
         if sku and item.get('productType') == 'Red Wine':
-            products[sku] = item
-    if len(products) < total * 0.90:
-        raise RuntimeError(f'Only {len(products)} unique products retrieved out of {total}; '
-                           'catalogue pagination may have changed.')
-    return list(products.values()), total
-
+            unique[sku] = item
+    if len(unique) < total * 0.90:
+        raise ValueError(f'Incomplete catalogue: {len(unique)} of {total} products')
+    return list(unique.values())
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_stock(sku):
+def stock(sku):
     try:
-        entries = get_json(INVENTORY, {'sku': sku})
-        if not isinstance(entries, list):
-            return None, 'Unverified (unexpected response)'
-        for entry in entries:
+        records = get_json('/ajax/get-product-inventory', {'sku': sku})
+        if not isinstance(records, list):
+            return None, 'Unverified'
+        for entry in records:
             if str(entry.get('storeNumber')) == '98':
-                amount = (entry.get('inventory') or {}).get('available')
-                if amount is None:
-                    return None, 'Unverified (quantity missing)'
-                count = int(amount)
-                return count, 'In stock' if count > 0 else 'Out of stock'
-        return None, 'Unverified (store not listed)'
-    except Exception as exc:
-        return None, f'Unverified ({type(exc).__name__})'
-
+                qty = (entry.get('inventory') or {}).get('available')
+                if qty is None:
+                    return None, 'Unverified'
+                qty = int(qty)
+                return qty, 'In stock' if qty > 0 else 'Out of stock'
+        return None, 'Unverified'
+    except Exception:
+        return None, 'Unverified'
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def bottle_photo(url):
-    """Return a browser-renderable data URI, or original HTTPS URL as fallback."""
+def photo(url):
     if not url:
         return None
     url = str(url).replace('http://', 'https://', 1)
     parsed = urlparse(url)
-    if parsed.scheme != 'https' or parsed.hostname not in ('www.bcliquorstores.com', 'bcliquorstores.com'):
+    if parsed.hostname not in ('www.bcliquorstores.com', 'bcliquorstores.com'):
         return None
-    # Catalogue sometimes supplies .jpeg, while actual product photos use .jpg.
-    # Try the verified .jpg path first; retain original URL as fallback.
-    corrected = url[:-5] + '.jpg' if url.lower().endswith('.jpeg') else url
-    candidates = list(dict.fromkeys((corrected, url)))
-    for candidate in candidates:
+    options = [url[:-5] + '.jpg', url] if url.lower().endswith('.jpeg') else [url]
+    for candidate in options:
         try:
-            response = requests.get(candidate, headers={**HEADERS, 'Accept': 'image/avif,image/webp,image/jpeg,image/png,image/*'}, timeout=8)
-            response.raise_for_status()
-            content_type = response.headers.get('Content-Type', '').split(';')[0].lower()
-            if content_type not in ('image/jpeg', 'image/png', 'image/webp', 'image/gif'):
-                continue
-            if not (100 < len(response.content) < 3_000_000):
-                continue
-            encoded = base64.b64encode(response.content).decode('ascii')
-            return f'data:{content_type};base64,{encoded}'
+            r = requests.get(candidate, headers=HEADERS, timeout=8)
+            r.raise_for_status()
+            mime = r.headers.get('Content-Type', '').split(';')[0].lower()
+            if mime in ('image/jpeg', 'image/png', 'image/webp') and 100 < len(r.content) < 3_000_000:
+                return 'data:' + mime + ';base64,' + base64.b64encode(r.content).decode('ascii')
         except requests.RequestException:
-            continue
-    # Browser may be able to load the public HTTPS image even if the server cannot.
+            pass
     return None
 
-
-def number(value):
-    try:
-        return float(value)
-    except (ValueError, TypeError):
-        return None
-
-
-PRICE_BANDS = [
-    ('Up to $10', 0, 10),
-    ('$10.01 to $15', 10, 15),
-    ('$15.01 to $20', 15, 20),
-    ('$20.01 to $25', 20, 25),
-    ('$25.01 to $30', 25, 30),
-    ('$30.01 to $40', 30, 40),
-    ('$40.01 to $50', 40, 50),
-    ('$50.01 to $75', 50, 75),
-    ('$75.01 to $100', 75, 100),
-    ('Over $100', 100, float('inf')),
-]
-PRICE_LABELS = [name for name, _, _ in PRICE_BANDS]
-
-
 def price_band(price):
-    for name, low, high in PRICE_BANDS:
-        if low <= price <= high if low == 0 else low < price <= high:
+    for name, low, high in BANDS:
+        if (low <= price <= high) if low == 0 else (low < price <= high):
             return name
     return None
 
-
 with st.sidebar:
     st.header('Your filters')
-    bands = st.multiselect('Price bands (CAD)', PRICE_LABELS,
-                           default=PRICE_LABELS[:5])
+    selected_bands = st.multiselect('Price bands (CAD)', LABELS, default=LABELS[:5])
     min_votes = st.number_input('More than this many customer ratings', 0, 100000, 40, step=10)
-    min_rating = st.slider('Minimum average customer rating', 0.0, 5.0, 3.7, 0.1)
-    min_stock = st.number_input('Minimum bottles at Tsawwassen', 1, 1000, 1)
+    min_rating = st.slider('Minimum average customer rating', 0., 5., 3.7, .1)
+    min_bottles = st.number_input('Minimum bottles at Tsawwassen', 1, 1000, 1)
     confirmed_only = st.checkbox('Only show confirmed Tsawwassen stock', value=True)
-    st.caption('Catalogue cached for 30 minutes; stock for 5 minutes.')
     if st.button('Clear data cache'):
-        fetch_catalogue.clear()
-        fetch_stock.clear()
-        bottle_photo.clear()
-        st.success('Cache cleared. Click Find wines to refresh.')
+        catalogue.clear(); stock.clear(); photo.clear()
+        st.info('Cache cleared. Click Find wines to refresh.')
 
 if st.button('Find wines', type='primary'):
-    if not bands:
-        st.warning('Choose at least one price band.')
+    if not selected_bands:
+        st.warning('Select at least one price band.')
     else:
         try:
-            with st.spinner('Retrieving red wine catalogue...'):
-                products, total = fetch_catalogue()
+            with st.spinner('Retrieving BCLIQUOR catalogue...'):
+                products = catalogue()
             matches = []
             for item in products:
-                price, rating = number(item.get('currentPrice')), number(item.get('consumerRating'))
                 try:
+                    price = float(item.get('currentPrice'))
+                    rating = float(item.get('consumerRating'))
                     votes = int(item.get('votes') or 0)
-                except (TypeError, ValueError):
-                    votes = 0
-                if price is None or rating is None or votes <= min_votes or rating < min_rating:
+                except (ValueError, TypeError):
                     continue
                 band = price_band(price)
-                if band not in bands:
+                if band not in selected_bands or rating < min_rating or votes <= min_votes:
                     continue
                 sku = str(item.get('sku') or '')
-                variety = item.get('redVarietal') or item.get('grapeType') or 'Unspecified'
                 region = item.get('region') or (item.get('subCategory') or {}).get('description') or 'Unspecified'
-                subregion = item.get('subRegion')
-                if subregion and str(subregion).strip().lower() not in ('other', 'none', 'null'):
-                    region = f'{region} / {subregion}'
-                sweetness_code = str(item.get('sweetness') or '').zfill(2)
-                sweetness = '00 - Dry' if sweetness_code == '00' else (sweetness_code or 'Unspecified')
-                matches.append({'Wine': item.get('name') or sku, 'SKU': sku,
-                                'Type': f'Red Wine - {variety}', 'Region': region, 'Sweetness': sweetness,
-                                'Price': price, 'Price band': band,
-                                'Rating': round(rating, 1), 'Number of ratings': votes,
-                                'Photo': str(item.get('image') or '').replace('http://', 'https://', 1),
-                                'Tsawwassen bottles': None, 'Stock status': 'Unverified',
-                                'Product link': BASE + '/product/' + sku})
+                sub = item.get('subRegion')
+                if sub and str(sub).lower() not in ('other', 'none'):
+                    region += ' / ' + str(sub)
+                sweetness = str(item.get('sweetness') or '').zfill(2)
+                matches.append({'Bottle': str(item.get('image') or ''), 'Wine': item.get('name') or sku,
+                                'Type': 'Red Wine - ' + str(item.get('redVarietal') or item.get('grapeType') or 'Other'),
+                                'Region': region, 'Sweetness': '00 - Dry' if sweetness == '00' else sweetness,
+                                'Price band': band, 'Price': price, 'Rating': round(rating, 1),
+                                'Ratings': votes, 'Stock': None, 'Status': 'Unverified',
+                                'Link': BASE + '/product/' + sku, 'SKU': sku})
             if matches:
-                progress = st.progress(0, 'Checking Store #98 inventory')
+                progress = st.progress(0, 'Checking Tsawwassen inventory')
                 with ThreadPoolExecutor(max_workers=8) as pool:
-                    jobs = {pool.submit(fetch_stock, row['SKU']): row for row in matches}
-                    for index, job in enumerate(as_completed(jobs), 1):
-                        row = jobs[job]
-                        try:
-                            row['Tsawwassen bottles'], row['Stock status'] = job.result()
-                        except Exception as exc:
-                            row['Stock status'] = f'Unverified ({type(exc).__name__})'
-                        progress.progress(index / len(jobs), f'Inventory {index}/{len(jobs)}')
+                    jobs = {pool.submit(stock, row['SKU']): row for row in matches}
+                    for i, future in enumerate(as_completed(jobs), 1):
+                        row = jobs[future]
+                        row['Stock'], row['Status'] = future.result()
+                        progress.progress(i / len(jobs), f'Inventory {i}/{len(jobs)}')
                 progress.empty()
-            st.session_state['wine_data'] = pd.DataFrame(matches)
-            st.session_state['catalogue_count'] = len(products)
-            st.session_state['catalogue_total'] = total
-            st.session_state['last_filters'] = (tuple(bands), min_votes, min_rating)
-        except Exception as exc:
-            st.error(f'Search failed: {exc}')
+            st.session_state['wines'] = pd.DataFrame(matches)
+            st.session_state['scanned'] = len(products)
+            st.session_state['search_bands'] = tuple(selected_bands)
+            st.session_state['search_votes'] = min_votes
+            st.session_state['search_rating'] = min_rating
+        except Exception as e:
+            st.error(f'Search failed: {e}')
 
-if 'wine_data' in st.session_state:
-    df = st.session_state['wine_data'].copy()
+if 'wines' in st.session_state:
+    df = st.session_state['wines']
     if df.empty:
-        st.info('No wines meet the price and ratings thresholds.')
+        st.info('No wines meet those criteria.')
     else:
-        stock_ok = df['Tsawwassen bottles'].apply(lambda x: x is not None and x >= min_stock)
-        shown = df[stock_ok].copy() if confirmed_only else df.copy()
-        shown = shown.sort_values(['Rating', 'Number of ratings'], ascending=[False, False])
-        st.success(f"Scanned {st.session_state['catalogue_count']:,} red wines. "
-                   f'{len(df)} meet price/rating filters; {int(stock_ok.sum())} have confirmed '
-                   f'Tsawwassen stock of at least {min_stock} bottle(s).')
-        st.caption('Results below use the filters from your last Find wines search. '
-                   'After changing price or rating thresholds, click Find wines again.')
-        if shown.empty:
-            st.warning('No confirmed matches. Uncheck the stock-only filter to inspect unverified wines.')
-        else:
-            st.download_button('⬇ Download displayed wines (CSV)', shown.to_csv(index=False).encode('utf-8'),
-                               'tsawwassen_red_wines.csv', 'text/csv')
-            group_options = ['All selected price bands'] + [b for b in PRICE_LABELS
-                                                              if b in shown['Price band'].values]
-            group = st.selectbox('Browse by price', group_options)
-            if group != 'All selected price bands':
-                shown = shown[shown['Price band'] == group]
-            st.caption(f'Showing {len(shown)} matching wines, sorted by highest rating. Scroll inside the table to browse.')
-            # Fetch thumbnails concurrently, while preserving original row order.
-            image_urls = shown['Photo'].fillna('').tolist()
-            unique_urls = list(dict.fromkeys(u for u in image_urls if u))
-            image_map = {}
+        in_stock = df['Stock'].apply(lambda x: x is not None and x >= min_bottles)
+        results = df[in_stock].copy() if confirmed_only else df.copy()
+        results = results.sort_values(['Rating', 'Ratings'], ascending=False)
+        st.success(f"Scanned {st.session_state['scanned']:,} red wines. {len(df)} meet price/rating filters; {int(in_stock.sum())} have confirmed Tsawwassen stock.")
+        st.caption('Changing price or rating thresholds requires clicking Find wines again. Stock-only and display-band selections update immediately.')
+        available_bands = [b for b in LABELS if b in set(results['Price band'])]
+        display_bands = st.multiselect('Show these price bands in the results', available_bands,
+                                      default=available_bands, key='display_bands')
+        results = results[results['Price band'].isin(display_bands)]
+        st.caption(f'{len(results)} wines displayed. Scroll vertically inside the table. Click column headings to sort.')
+        st.download_button('⬇ Download displayed wines (CSV)', results.to_csv(index=False).encode('utf-8'),
+                           'tsawwassen_red_wines.csv', 'text/csv')
+        if not results.empty:
+            urls = list(dict.fromkeys(results['Bottle'].fillna('').tolist()))
             with st.spinner('Preparing bottle thumbnails...'):
                 with ThreadPoolExecutor(max_workers=12) as pool:
-                    futures = {pool.submit(bottle_photo, url): url for url in unique_urls}
-                    for future in as_completed(futures):
-                        url = futures[future]
-                        try:
-                            image_map[url] = future.result()
-                        except Exception:
-                            image_map[url] = None
-            table = shown.copy()
-            table['Photo'] = table['Photo'].map(image_map)
-            table['Tsawwassen bottles'] = pd.to_numeric(table['Tsawwassen bottles'], errors='coerce')
-            st.dataframe(
-                table[['Photo', 'Wine', 'Type', 'Region', 'Sweetness', 'Price band', 'Price', 'Rating', 'Number of ratings',
-                       'Tsawwassen bottles', 'Stock status', 'Product link']],
-                hide_index=True, use_container_width=True, height=750,
-                column_config={
-                    'Photo': st.column_config.ImageColumn('Bottle', width='small'),
-                    'Wine': st.column_config.TextColumn('Wine', width='large'),
-                    'Type': st.column_config.TextColumn('Type', width='medium'),
-                    'Region': st.column_config.TextColumn('Region', width='medium'),
-                    'Sweetness': st.column_config.TextColumn('Sweetness', width='small'),
-                    'Price band': st.column_config.TextColumn('Price band', width='small'),
-                    'Price': st.column_config.NumberColumn('Price (CAD)', format='$%.2f'),
-                    'Rating': st.column_config.NumberColumn('Rating', format='%.1f'),
-                    'Number of ratings': st.column_config.NumberColumn('Ratings', format='%d'),
-                    'Tsawwassen bottles': st.column_config.NumberColumn('Tsawwassen stock', format='%.0f'),
-                    'Stock status': st.column_config.TextColumn('Stock status'),
-                    'Product link': st.column_config.LinkColumn('BCLIQUOR link', display_text='View wine'),
-                },
-            )
-            missing = sum(not image_map.get(url) for url in image_urls)
-            if missing:
-                st.caption(f'{missing} bottle image(s) could not be retrieved from BCLIQUOR. '
-                           'Product links and other wine details remain available.')
+                    jobs = {pool.submit(photo, u): u for u in urls if u}
+                    images = {}
+                    for future in as_completed(jobs):
+                        images[jobs[future]] = future.result()
+            table = results.copy()
+            table['Bottle'] = table['Bottle'].map(images)
+            table['Stock'] = pd.to_numeric(table['Stock'], errors='coerce')
+            # Compact default view keeps the product link visible on typical desktop screens.
+            columns = ['Bottle', 'Wine', 'Type', 'Region', 'Sweetness', 'Price band', 'Price', 'Rating', 'Ratings', 'Stock', 'Link']
+            st.dataframe(table[columns], hide_index=True, use_container_width=True, height=720,
+                         column_config={
+                             'Bottle': st.column_config.ImageColumn('Bottle', width='small'),
+                             'Wine': st.column_config.TextColumn('Wine', width='medium'),
+                             'Type': st.column_config.TextColumn('Type', width='small'),
+                             'Region': st.column_config.TextColumn('Region', width='small'),
+                             'Sweetness': st.column_config.TextColumn('Sweet', width='small'),
+                             'Price band': st.column_config.TextColumn('Band', width='small'),
+                             'Price': st.column_config.NumberColumn('Price', format='$%.2f', width='small'),
+                             'Rating': st.column_config.NumberColumn('Stars', format='%.1f', width='small'),
+                             'Ratings': st.column_config.NumberColumn('# Ratings', format='%d', width='small'),
+                             'Stock': st.column_config.NumberColumn('Stock #98', format='%.0f', width='small'),
+                             'Link': st.column_config.LinkColumn('Product', display_text='View', width='small'),
+                         })
+            with st.expander('Inventory verification details'):
+                st.dataframe(results[['Wine', 'SKU', 'Stock', 'Status']], hide_index=True)
 
-st.caption('Independent personal tool, not affiliated with BCLIQUOR. '
-           'Stock may change; confirm with the store before travelling. Prices exclude taxes/deposits.')
+st.caption('Independent tool, not affiliated with BCLIQUOR. Inventory can change; confirm with the store before travelling. Prices exclude taxes and deposits.')

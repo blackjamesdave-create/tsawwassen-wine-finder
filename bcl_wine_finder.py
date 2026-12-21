@@ -12,13 +12,13 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 BASE = 'https://www.bcliquorstores.com'
-HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36', 'Accept': '*/*', 'Referer': BASE + '/product-catalogue?category=wine&type=red%20wine'}
+HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36', 'Accept': '*/*', 'Referer': BASE + '/product-catalogue?category=wine'}
 BANDS = [('Up to $10', 0, 10), ('$10.01 to $15', 10, 15), ('$15.01 to $20', 15, 20), ('$20.01 to $25', 20, 25), ('$25.01 to $30', 25, 30), ('$30.01 to $40', 30, 40), ('$40.01 to $50', 40, 50), ('$50.01 to $75', 50, 75), ('$75.01 to $100', 75, 100), ('Over $100', 100, float('inf'))]
 LABELS = [x[0] for x in BANDS]
 
-st.set_page_config(page_title='BC Red Wine Finder', page_icon='🍷', layout='wide', initial_sidebar_state='collapsed')
-st.title('🍷 BC Red Wine Finder')
-st.caption('BCLIQUOR red wines | Choose a store | Prices in CAD')
+st.set_page_config(page_title='BC Wine Finder', page_icon='🍷', layout='wide', initial_sidebar_state='collapsed')
+st.title('🍷 BC Wine Finder')
+st.caption('BCLIQUOR wines | Choose categories and store | Prices in CAD')
 
 def get_json(path, params):
     r = requests.get(BASE + path, params=params, headers=HEADERS, timeout=25)
@@ -27,14 +27,14 @@ def get_json(path, params):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def catalogue():
-    params = {'type': 'red wine', 'category': 'wine', 'sort': 'name.raw:asc', 'size': 24}
+    params = {'category': 'wine', 'sort': 'name.raw:asc', 'size': 24}
     first = get_json('/ajax/browse', {**params, 'page': 1})
     total = int(first.get('hits', {}).get('total', 0))
     hits = list(first.get('hits', {}).get('hits', []))
     if not hits or total <= 0:
         raise ValueError('BCLIQUOR catalogue returned no products')
     pages = math.ceil(total / 24)
-    if pages > 150:
+    if pages > 800:
         raise ValueError('Unexpected catalogue size')
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {pool.submit(get_json, '/ajax/browse', {**params, 'page': p}): p for p in range(2, pages + 1)}
@@ -45,7 +45,7 @@ def catalogue():
     for hit in hits:
         item = hit.get('_source') or {}
         sku = str(item.get('sku') or hit.get('_id') or '')
-        if sku and item.get('productType') == 'Red Wine':
+        if sku and (str((item.get('category') or {}).get('description', '')).lower() == 'wine' or 'wine' in str(item.get('productType', '')).lower() or item.get('isBCVQA')):
             unique[sku] = item
     if len(unique) < total * 0.90:
         raise ValueError(f'Incomplete catalogue: {len(unique)} of {total} products')
@@ -93,6 +93,60 @@ def price_band(price):
         if (low <= price <= high) if low == 0 else (low < price <= high):
             return name
     return None
+
+WINE_CATEGORIES = ['Red wine', 'White wine', 'BC VQA', 'Sparkling wine', 'Rosé', 'Port', 'Icewine', 'Bordeaux']
+
+
+def product_categories(item):
+    """Classify using catalogue fields; categories may overlap."""
+    product_type = str(item.get('productType') or '').lower()
+    name = str(item.get('name') or '').lower()
+    varietal = str(item.get('redVarietal') or item.get('whiteVarietal') or '').lower()
+    region = str(item.get('region') or '').lower()
+    subregion = str(item.get('subRegion') or '').lower()
+    class_name = str((item.get('class') or {}).get('description') or '').lower()
+    combined = ' '.join([product_type, class_name, name, varietal])
+    result = set()
+    if 'red wine' in product_type or 'red wine' in class_name:
+        result.add('Red wine')
+    if 'white wine' in product_type or 'white wine' in class_name:
+        result.add('White wine')
+    if item.get('isBCVQA') is True or 'bc vqa' in [str(c).lower() for c in (item.get('certificates') or [])]:
+        result.add('BC VQA')
+    if 'sparkling' in combined or 'champagne' in combined or 'prosecco' in combined or 'cava' in combined:
+        result.add('Sparkling wine')
+    if 'rosé' in combined or 'rose wine' in combined or 'rosé wine' in combined or product_type in ('rose', 'rosé'):
+        result.add('Rosé')
+    if 'port wine' in combined or 'port -' in combined or product_type == 'port' or 'port wine' in class_name or class_name.endswith(' port'):
+        result.add('Port')
+    if 'icewine' in combined or 'ice wine' in combined:
+        result.add('Icewine')
+    if 'bordeaux' in region or 'bordeaux' in subregion or 'bordeaux' in class_name or 'bordeaux' in name:
+        result.add('Bordeaux')
+    return result
+
+
+st.subheader('Wine categories')
+for i, category in enumerate(WINE_CATEGORIES):
+    key = f'wine_category_{i}'
+    if key not in st.session_state:
+        st.session_state[key] = (category == 'Red wine')
+cat_all, cat_clear, _ = st.columns([1, 1, 4])
+with cat_all:
+    if st.button('Select all categories', use_container_width=True):
+        for i in range(len(WINE_CATEGORIES)):
+            st.session_state[f'wine_category_{i}'] = True
+with cat_clear:
+    if st.button('Clear categories', use_container_width=True):
+        for i in range(len(WINE_CATEGORIES)):
+            st.session_state[f'wine_category_{i}'] = False
+category_cols = st.columns(4)
+selected_categories = []
+for i, category in enumerate(WINE_CATEGORIES):
+    with category_cols[i % 4]:
+        if st.checkbox(category, key=f'wine_category_{i}'):
+            selected_categories.append(category)
+st.caption('Categories can overlap. BC VQA and Bordeaux are also classifications of other wine types.')
 
 st.subheader('Find wines')
 store_left, store_right = st.columns([1, 3])
@@ -142,7 +196,9 @@ if st.button('Clear data cache'):
     st.info('Cache cleared. Click Find wines to refresh.')
 
 if st.button('Find wines', type='primary'):
-    if not selected_bands:
+    if not selected_categories:
+        st.warning('Select at least one wine category.')
+    elif not selected_bands:
         st.warning('Select at least one price band.')
     else:
         try:
@@ -156,6 +212,9 @@ if st.button('Find wines', type='primary'):
                     votes = int(item.get('votes') or 0)
                 except (ValueError, TypeError):
                     continue
+                categories = product_categories(item)
+                if not categories.intersection(selected_categories):
+                    continue
                 band = price_band(price)
                 if band not in selected_bands or rating < min_rating or votes <= min_votes:
                     continue
@@ -166,7 +225,7 @@ if st.button('Find wines', type='primary'):
                     region += ' / ' + str(sub)
                 sweetness = str(item.get('sweetness') or '').zfill(2)
                 matches.append({'Bottle': str(item.get('image') or ''), 'Wine': item.get('name') or sku,
-                                'Type': 'Red Wine - ' + str(item.get('redVarietal') or item.get('grapeType') or 'Other'),
+                                'Type': str(item.get('productType') or 'Wine') + ' - ' + str(item.get('redVarietal') or item.get('whiteVarietal') or item.get('grapeType') or 'Other'),
                                 'Region': region, 'Sweetness': '00 - Dry' if sweetness == '00' else sweetness,
                                 'Price band': band, 'Price': price, 'Rating': round(rating, 1),
                                 'Ratings': votes, 'Stock': None, 'Status': 'Unverified',
@@ -183,14 +242,15 @@ if st.button('Find wines', type='primary'):
             st.session_state['wines'] = pd.DataFrame(matches)
             st.session_state['scanned'] = len(products)
             st.session_state['searched_store'] = store_number
+            st.session_state['search_categories'] = tuple(selected_categories)
             st.session_state['search_bands'] = tuple(selected_bands)
             st.session_state['search_votes'] = min_votes
             st.session_state['search_rating'] = min_rating
         except Exception as e:
             st.error(f'Search failed: {e}')
 
-if 'wines' in st.session_state and st.session_state.get('searched_store') != store_number:
-    st.warning('Store changed. Click Find wines to refresh inventory for the newly selected store.')
+if 'wines' in st.session_state and (st.session_state.get('searched_store') != store_number or st.session_state.get('search_categories') != tuple(selected_categories)):
+    st.warning('Store or wine categories changed. Click Find wines to refresh the results.')
 elif 'wines' in st.session_state:
     df = st.session_state['wines']
     if df.empty:
@@ -199,7 +259,7 @@ elif 'wines' in st.session_state:
         in_stock = df['Stock'].apply(lambda x: x is not None and x >= min_bottles)
         results = df[in_stock].copy() if confirmed_only else df.copy()
         results = results.sort_values(['Rating', 'Ratings'], ascending=False)
-        st.success(f"Scanned {st.session_state['scanned']:,} red wines. {len(df)} meet price/rating filters; {int(in_stock.sum())} have confirmed stock at Store #{store_number}.")
+        st.success(f"Scanned {st.session_state['scanned']:,} wines. {len(df)} meet price/rating filters; {int(in_stock.sum())} have confirmed stock at Store #{store_number}.")
         st.caption('Changing price or rating thresholds requires clicking Find wines again. Stock-only and display-band selections update immediately.')
         available_bands = [b for b in LABELS if b in set(results['Price band'])]
         display_bands = st.multiselect('Show these price bands in the results', available_bands,
@@ -209,7 +269,7 @@ elif 'wines' in st.session_state:
         # dropdown filtering. Place compact, immediately applied filters above it.
         st.caption(f'{len(results)} wines available. Use the dropdown arrows in the Type and Region column headings to filter.')
         st.download_button('⬇ Download displayed wines (CSV)', results.to_csv(index=False).encode('utf-8'),
-                           f'bc_red_wines_store_{store_number}.csv', 'text/csv')
+                           f'bc_wines_store_{store_number}.csv', 'text/csv')
         if not results.empty:
             urls = list(dict.fromkeys(results['Bottle'].fillna('').tolist()))
             with st.spinner('Preparing bottle thumbnails...'):

@@ -96,7 +96,26 @@ def price_band(price):
 
 with st.sidebar:
     st.header('Your filters')
-    selected_bands = st.multiselect('Price bands (CAD)', LABELS, default=LABELS[:5])
+    st.subheader('Price bands (CAD)')
+    # Initialize individual choices once; button actions update widget state
+    # before the checkboxes are instantiated on the next rerun.
+    for index in range(len(LABELS)):
+        key = f'price_band_{index}'
+        if key not in st.session_state:
+            st.session_state[key] = index < 5
+    all_col, none_col = st.columns(2)
+    with all_col:
+        if st.button('Select all', use_container_width=True):
+            for index in range(len(LABELS)):
+                st.session_state[f'price_band_{index}'] = True
+    with none_col:
+        if st.button('Clear all', use_container_width=True):
+            for index in range(len(LABELS)):
+                st.session_state[f'price_band_{index}'] = False
+    selected_bands = []
+    for index, label in enumerate(LABELS):
+        if st.checkbox(label, key=f'price_band_{index}'):
+            selected_bands.append(label)
     min_votes = st.number_input('More than this many customer ratings', 0, 100000, 40, step=10)
     min_rating = st.slider('Minimum average customer rating', 0., 5., 3.7, .1)
     min_bottles = st.number_input('Minimum bottles at Tsawwassen', 1, 1000, 1)
@@ -208,14 +227,14 @@ if 'wines' in st.session_state:
 #gridRoot .status{padding:5px;color:#555;font-size:11px}
 </style>
 <div id="gridRoot"><div class="status" id="gridCount"></div><div class="scroll"><table><colgroup>
-<col style="width:32px"><col style="width:22%"><col style="width:10%"><col style="width:10%"><col style="width:76px"><col style="width:48px"><col style="width:42px"><col style="width:53px"><col style="width:43px"><col style="width:40px">
+<col style="width:32px"><col style="width:22%"><col style="width:10%"><col style="width:10%"><col style="width:76px"><col style="width:48px"><col style="width:42px"><col style="width:53px"><col style="width:43px">
 </colgroup><thead><tr>
 <th>Bottle</th><th><button data-sort="Wine">Wine ↕</button></th>
 <th>Type<select class="filter" id="typeFilter" aria-label="Filter Type"><option value="">All types</option></select></th>
 <th>Region<select class="filter" id="regionFilter" aria-label="Filter Region"><option value="">All regions</option></select></th>
 <th><button data-sort="Price band">Band ↕</button></th><th class="num"><button data-sort="Price">Price ↕</button></th>
 <th class="num"><button data-sort="Rating">Stars ↕</button></th><th class="num"><button data-sort="Ratings"># Reviews ↕</button></th>
-<th class="num"><button data-sort="Stock">Stock ↕</button></th><th>Link</th>
+<th class="num"><button data-sort="Stock">Stock ↕</button></th>
 </tr></thead><tbody id="wineRows"></tbody></table></div></div>
 <script>
 (function(){
@@ -229,7 +248,7 @@ if 'wines' in st.session_state:
   let rows=data.filter(r=>(!type.value||r.Type===type.value)&&(!region.value||r.Region===region.value));
   rows.sort((a,b)=>{let x=a[sort],y=b[sort];let v=(typeof x==='number'&&typeof y==='number')?x-y:String(x??'').localeCompare(String(y??''));return ascending?v:-v});
   count.textContent=rows.length+' of '+data.length+' wines shown. Filter Type or Region in the column header; click other headers to sort.';
-  body.innerHTML=rows.map(r=>'<tr><td>'+(r.Bottle?'<img loading="lazy" src="'+esc(r.Bottle)+'" alt="Bottle">':'')+'</td><td title="'+esc(r.Wine)+'">'+esc(r.Wine)+'</td><td title="'+esc(r.Type)+'">'+esc(r.Type)+'</td><td title="'+esc(r.Region)+'">'+esc(r.Region)+'</td><td>'+esc(r['Price band'])+'</td><td class="num">$'+Number(r.Price).toFixed(2)+'</td><td class="num">'+Number(r.Rating).toFixed(1)+'</td><td class="num">'+esc(r.Ratings)+'</td><td class="num">'+esc(r.Stock??'')+'</td><td><a href="'+esc(r.Link)+'" target="_blank" rel="noopener noreferrer">View</a></td></tr>').join('');
+  body.innerHTML=rows.map(r=>'<tr><td>'+(r.Bottle?'<img loading="lazy" src="'+esc(r.Bottle)+'" alt="Bottle">':'')+'</td><td title="'+esc(r.Wine)+'"><a href="'+esc(r.Link)+'" target="_blank" rel="noopener noreferrer">'+esc(r.Wine)+'</a></td><td title="'+esc(r.Type)+'">'+esc(r.Type)+'</td><td title="'+esc(r.Region)+'">'+esc(r.Region)+'</td><td>'+esc(r['Price band'])+'</td><td class="num">$'+Number(r.Price).toFixed(2)+'</td><td class="num">'+Number(r.Rating).toFixed(1)+'</td><td class="num">'+esc(r.Ratings)+'</td><td class="num">'+esc(r.Stock??'')+'</td></tr>').join('');
  }
  type.addEventListener('change',draw);region.addEventListener('change',draw);
  root.querySelectorAll('button[data-sort]').forEach(btn=>btn.addEventListener('click',()=>{const field=btn.dataset.sort;ascending=sort===field?!ascending:field==='Wine'||field==='Price band';sort=field;draw()}));

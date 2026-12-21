@@ -1,5 +1,6 @@
-"""Tsawwassen wine finder: fast public JSON lookup with paginated visual cards."""
+"""Tsawwassen wine finder: compact, scrollable table using public JSON data."""
 import math
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 import requests
@@ -77,25 +78,31 @@ def fetch_stock(sku):
         return None, f'Unverified ({type(exc).__name__})'
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=86400, show_spinner=False)
 def bottle_photo(url):
-    """Fetch image bytes server-side: avoids browser hotlink / mixed-content failures."""
+    """Return a browser-renderable data URI, or original HTTPS URL as fallback."""
     if not url:
         return None
     url = str(url).replace('http://', 'https://', 1)
     parsed = urlparse(url)
     if parsed.scheme != 'https' or parsed.hostname not in ('www.bcliquorstores.com', 'bcliquorstores.com'):
         return None
-    try:
-        response = requests.get(url, headers=HEADERS, timeout=12)
-        response.raise_for_status()
-        if not response.headers.get('Content-Type', '').lower().startswith('image/'):
-            return None
-        if len(response.content) > 3_000_000:
-            return None
-        return response.content
-    except requests.RequestException:
-        return None
+    # Fetch via server to avoid mixed-content and remote image hotlink restrictions.
+    for candidate in (url, url.replace('https://', 'http://', 1)):
+        try:
+            response = requests.get(candidate, headers={**HEADERS, 'Accept': 'image/avif,image/webp,image/jpeg,image/png,image/*'}, timeout=8)
+            response.raise_for_status()
+            content_type = response.headers.get('Content-Type', '').split(';')[0].lower()
+            if content_type not in ('image/jpeg', 'image/png', 'image/webp', 'image/gif'):
+                continue
+            if not (100 < len(response.content) < 3_000_000):
+                continue
+            encoded = base64.b64encode(response.content).decode('ascii')
+            return f'data:{content_type};base64,{encoded}'
+        except requests.RequestException:
+            continue
+    # Browser may be able to load the public HTTPS image even if the server cannot.
+    return url
 
 
 def number(value):
@@ -188,31 +195,43 @@ if 'wine_data' in st.session_state:
             group = st.radio('Browse by price', group_options, horizontal=True)
             if group != 'Both price bands':
                 shown = shown[shown['Price band'] == group]
-            st.caption(f'Showing all {len(shown)} matching wines, sorted by highest rating. Scroll down to browse.')
-            visible = shown
-            for row in visible.to_dict('records'):
-                with st.container(border=True):
-                    image_col, info_col = st.columns([1, 4], gap='medium')
-                    with image_col:
-                        photo = bottle_photo(row['Photo'])
-                        if photo:
-                            st.image(photo, width=110)
-                        else:
-                            st.caption('Photo unavailable')
-                    with info_col:
-                        st.markdown(f"**{row['Wine']}**")
-                        st.markdown(f"**${row['Price']:.2f}** · ⭐ {row['Rating']:.1f}/5 "
-                                    f"({row['Number of ratings']} ratings)")
-                        qty = row['Tsawwassen bottles']
-                        if qty is not None:
-                            st.markdown(f"**{qty} bottles at Tsawwassen** · {row['Stock status']}")
-                        else:
-                            st.markdown(f"**{row['Stock status']}**")
-                        st.markdown(f"[View on BCLIQUOR]({row['Product link']}) · SKU {row['SKU']}")
-            with st.expander('View all matching wines as a table'):
-                st.dataframe(shown[['Wine', 'Price band', 'Price', 'Rating', 'Number of ratings',
-                                    'Tsawwassen bottles', 'Stock status', 'Product link']],
-                             hide_index=True, use_container_width=True)
+            st.caption(f'Showing {len(shown)} matching wines, sorted by highest rating. Scroll inside the table to browse.')
+            # Fetch thumbnails concurrently, while preserving original row order.
+            image_urls = shown['Photo'].fillna('').tolist()
+            unique_urls = list(dict.fromkeys(u for u in image_urls if u))
+            image_map = {}
+            with st.spinner('Preparing bottle thumbnails...'):
+                with ThreadPoolExecutor(max_workers=12) as pool:
+                    futures = {pool.submit(bottle_photo, url): url for url in unique_urls}
+                    for future in as_completed(futures):
+                        url = futures[future]
+                        try:
+                            image_map[url] = future.result()
+                        except Exception:
+                            image_map[url] = None
+            table = shown.copy()
+            table['Photo'] = table['Photo'].map(image_map)
+            table['Tsawwassen bottles'] = pd.to_numeric(table['Tsawwassen bottles'], errors='coerce')
+            st.dataframe(
+                table[['Photo', 'Wine', 'Price band', 'Price', 'Rating', 'Number of ratings',
+                       'Tsawwassen bottles', 'Stock status', 'Product link']],
+                hide_index=True, use_container_width=True, height=750,
+                column_config={
+                    'Photo': st.column_config.ImageColumn('Bottle', width='small'),
+                    'Wine': st.column_config.TextColumn('Wine', width='large'),
+                    'Price band': st.column_config.TextColumn('Price band', width='small'),
+                    'Price': st.column_config.NumberColumn('Price (CAD)', format='$%.2f'),
+                    'Rating': st.column_config.NumberColumn('Rating', format='%.1f'),
+                    'Number of ratings': st.column_config.NumberColumn('Ratings', format='%d'),
+                    'Tsawwassen bottles': st.column_config.NumberColumn('Tsawwassen stock', format='%.0f'),
+                    'Stock status': st.column_config.TextColumn('Stock status'),
+                    'Product link': st.column_config.LinkColumn('BCLIQUOR link', display_text='View wine'),
+                },
+            )
+            missing = sum(not image_map.get(url) for url in image_urls)
+            if missing:
+                st.caption(f'{missing} bottle image(s) could not be retrieved from BCLIQUOR. '
+                           'Product links and other wine details remain available.')
 
 st.caption('Independent personal tool, not affiliated with BCLIQUOR. '
            'Stock may change; confirm with the store before travelling. Prices exclude taxes/deposits.')

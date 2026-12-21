@@ -87,8 +87,11 @@ def bottle_photo(url):
     parsed = urlparse(url)
     if parsed.scheme != 'https' or parsed.hostname not in ('www.bcliquorstores.com', 'bcliquorstores.com'):
         return None
-    # Fetch via server to avoid mixed-content and remote image hotlink restrictions.
-    for candidate in (url, url.replace('https://', 'http://', 1)):
+    # Catalogue sometimes supplies .jpeg, while actual product photos use .jpg.
+    # Try the verified .jpg path first; retain original URL as fallback.
+    corrected = url[:-5] + '.jpg' if url.lower().endswith('.jpeg') else url
+    candidates = list(dict.fromkeys((corrected, url)))
+    for candidate in candidates:
         try:
             response = requests.get(candidate, headers={**HEADERS, 'Accept': 'image/avif,image/webp,image/jpeg,image/png,image/*'}, timeout=8)
             response.raise_for_status()
@@ -102,7 +105,7 @@ def bottle_photo(url):
         except requests.RequestException:
             continue
     # Browser may be able to load the public HTTPS image even if the server cannot.
-    return url
+    return None
 
 
 def number(value):

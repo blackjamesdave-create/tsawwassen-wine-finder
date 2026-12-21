@@ -16,9 +16,9 @@ HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 BANDS = [('Up to $10', 0, 10), ('$10.01 to $15', 10, 15), ('$15.01 to $20', 15, 20), ('$20.01 to $25', 20, 25), ('$25.01 to $30', 25, 30), ('$30.01 to $40', 30, 40), ('$40.01 to $50', 40, 50), ('$50.01 to $75', 50, 75), ('$75.01 to $100', 75, 100), ('Over $100', 100, float('inf'))]
 LABELS = [x[0] for x in BANDS]
 
-st.set_page_config(page_title='Tsawwassen Red Wine Finder', page_icon='🍷', layout='wide')
-st.title('🍷 Tsawwassen Red Wine Finder')
-st.caption('BCLIQUOR red wines | Tsawwassen Store #98 | Prices in CAD')
+st.set_page_config(page_title='BC Red Wine Finder', page_icon='🍷', layout='wide', initial_sidebar_state='collapsed')
+st.title('🍷 BC Red Wine Finder')
+st.caption('BCLIQUOR red wines | Choose a store | Prices in CAD')
 
 def get_json(path, params):
     r = requests.get(BASE + path, params=params, headers=HEADERS, timeout=25)
@@ -52,13 +52,13 @@ def catalogue():
     return list(unique.values())
 
 @st.cache_data(ttl=300, show_spinner=False)
-def stock(sku):
+def stock(sku, store_number):
     try:
         records = get_json('/ajax/get-product-inventory', {'sku': sku})
         if not isinstance(records, list):
             return None, 'Unverified'
         for entry in records:
-            if str(entry.get('storeNumber')) == '98':
+            if str(entry.get('storeNumber')) == str(store_number):
                 qty = (entry.get('inventory') or {}).get('available')
                 if qty is None:
                     return None, 'Unverified'
@@ -94,35 +94,52 @@ def price_band(price):
             return name
     return None
 
-with st.sidebar:
-    st.header('Your filters')
-    st.subheader('Price bands (CAD)')
-    # Initialize individual choices once; button actions update widget state
-    # before the checkboxes are instantiated on the next rerun.
-    for index in range(len(LABELS)):
-        key = f'price_band_{index}'
-        if key not in st.session_state:
-            st.session_state[key] = index < 5
-    all_col, none_col = st.columns(2)
-    with all_col:
-        if st.button('Select all', use_container_width=True):
-            for index in range(len(LABELS)):
-                st.session_state[f'price_band_{index}'] = True
-    with none_col:
-        if st.button('Clear all', use_container_width=True):
-            for index in range(len(LABELS)):
-                st.session_state[f'price_band_{index}'] = False
-    selected_bands = []
-    for index, label in enumerate(LABELS):
-        if st.checkbox(label, key=f'price_band_{index}'):
-            selected_bands.append(label)
+st.subheader('Find wines')
+store_left, store_right = st.columns([1, 3])
+with store_left:
+    store_number = st.number_input('BCLIQUOR store number', min_value=1, max_value=999, value=98, step=1,
+                                   help='Default is Tsawwassen (#98). Find other store numbers using the BCLIQUOR store locator.')
+with store_right:
+    st.markdown('**Selected store:** ' + ('Tsawwassen (#98)' if store_number == 98 else f'Store #{store_number}'))
+    st.markdown('[Find your store number on BCLIQUOR](https://www.bcliquorstores.com/store/locator)')
+st.caption('Store inventory is checked for the number above. A store not listed in an inventory response is marked Unverified.')
+
+st.markdown('**Price bands (CAD)**')
+for index in range(len(LABELS)):
+    key = f'price_band_{index}'
+    if key not in st.session_state:
+        st.session_state[key] = True
+all_col, none_col, _ = st.columns([1, 1, 4])
+with all_col:
+    if st.button('Select all', use_container_width=True):
+        for index in range(len(LABELS)):
+            st.session_state[f'price_band_{index}'] = True
+with none_col:
+    if st.button('Clear all', use_container_width=True):
+        for index in range(len(LABELS)):
+            st.session_state[f'price_band_{index}'] = False
+# Compact rows across the page instead of a long sidebar.
+selected_bands = []
+for start in range(0, len(LABELS), 5):
+    columns = st.columns(5)
+    for offset, label in enumerate(LABELS[start:start + 5]):
+        index = start + offset
+        with columns[offset]:
+            if st.checkbox(label, key=f'price_band_{index}'):
+                selected_bands.append(label)
+
+rating_col, stars_col, stock_col, confirm_col = st.columns(4)
+with rating_col:
     min_votes = st.number_input('More than this many customer ratings', 0, 100000, 40, step=10)
-    min_rating = st.slider('Minimum average customer rating', 0., 5., 3.7, .1)
-    min_bottles = st.number_input('Minimum bottles at Tsawwassen', 1, 1000, 1)
-    confirmed_only = st.checkbox('Only show confirmed Tsawwassen stock', value=True)
-    if st.button('Clear data cache'):
-        catalogue.clear(); stock.clear(); photo.clear()
-        st.info('Cache cleared. Click Find wines to refresh.')
+with stars_col:
+    min_rating = st.slider('Minimum average customer rating', 0., 5., 4.0, .1)
+with stock_col:
+    min_bottles = st.number_input('Minimum bottles at selected store', 1, 1000, 1)
+with confirm_col:
+    confirmed_only = st.checkbox('Only show confirmed store stock', value=True)
+if st.button('Clear data cache'):
+    catalogue.clear(); stock.clear(); photo.clear()
+    st.info('Cache cleared. Click Find wines to refresh.')
 
 if st.button('Find wines', type='primary'):
     if not selected_bands:
@@ -155,9 +172,9 @@ if st.button('Find wines', type='primary'):
                                 'Ratings': votes, 'Stock': None, 'Status': 'Unverified',
                                 'Link': BASE + '/product/' + sku, 'SKU': sku})
             if matches:
-                progress = st.progress(0, 'Checking Tsawwassen inventory')
+                progress = st.progress(0, f'Checking Store #{store_number} inventory')
                 with ThreadPoolExecutor(max_workers=8) as pool:
-                    jobs = {pool.submit(stock, row['SKU']): row for row in matches}
+                    jobs = {pool.submit(stock, row['SKU'], store_number): row for row in matches}
                     for i, future in enumerate(as_completed(jobs), 1):
                         row = jobs[future]
                         row['Stock'], row['Status'] = future.result()
@@ -165,13 +182,16 @@ if st.button('Find wines', type='primary'):
                 progress.empty()
             st.session_state['wines'] = pd.DataFrame(matches)
             st.session_state['scanned'] = len(products)
+            st.session_state['searched_store'] = store_number
             st.session_state['search_bands'] = tuple(selected_bands)
             st.session_state['search_votes'] = min_votes
             st.session_state['search_rating'] = min_rating
         except Exception as e:
             st.error(f'Search failed: {e}')
 
-if 'wines' in st.session_state:
+if 'wines' in st.session_state and st.session_state.get('searched_store') != store_number:
+    st.warning('Store changed. Click Find wines to refresh inventory for the newly selected store.')
+elif 'wines' in st.session_state:
     df = st.session_state['wines']
     if df.empty:
         st.info('No wines meet those criteria.')
@@ -179,7 +199,7 @@ if 'wines' in st.session_state:
         in_stock = df['Stock'].apply(lambda x: x is not None and x >= min_bottles)
         results = df[in_stock].copy() if confirmed_only else df.copy()
         results = results.sort_values(['Rating', 'Ratings'], ascending=False)
-        st.success(f"Scanned {st.session_state['scanned']:,} red wines. {len(df)} meet price/rating filters; {int(in_stock.sum())} have confirmed Tsawwassen stock.")
+        st.success(f"Scanned {st.session_state['scanned']:,} red wines. {len(df)} meet price/rating filters; {int(in_stock.sum())} have confirmed stock at Store #{store_number}.")
         st.caption('Changing price or rating thresholds requires clicking Find wines again. Stock-only and display-band selections update immediately.')
         available_bands = [b for b in LABELS if b in set(results['Price band'])]
         display_bands = st.multiselect('Show these price bands in the results', available_bands,
@@ -189,7 +209,7 @@ if 'wines' in st.session_state:
         # dropdown filtering. Place compact, immediately applied filters above it.
         st.caption(f'{len(results)} wines available. Use the dropdown arrows in the Type and Region column headings to filter.')
         st.download_button('⬇ Download displayed wines (CSV)', results.to_csv(index=False).encode('utf-8'),
-                           'tsawwassen_red_wines.csv', 'text/csv')
+                           f'bc_red_wines_store_{store_number}.csv', 'text/csv')
         if not results.empty:
             urls = list(dict.fromkeys(results['Bottle'].fillna('').tolist()))
             with st.spinner('Preparing bottle thumbnails...'):

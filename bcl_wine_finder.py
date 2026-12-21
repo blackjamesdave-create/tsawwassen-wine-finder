@@ -1,5 +1,7 @@
 """Tsawwassen wine finder: fast catalogue and inventory, compact filterable table."""
 import base64
+import json
+import html
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
@@ -7,6 +9,7 @@ from urllib.parse import urlparse
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 BASE = 'https://www.bcliquorstores.com'
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36', 'Accept': '*/*', 'Referer': BASE + '/product-catalogue?category=wine&type=red%20wine'}
@@ -165,25 +168,7 @@ if 'wines' in st.session_state:
         results = results[results['Price band'].isin(display_bands)]
         # Streamlit's dataframe headers sort but do not provide Excel-style
         # dropdown filtering. Place compact, immediately applied filters above it.
-        type_options = sorted(results['Type'].dropna().unique().tolist())
-        region_options = sorted(results['Region'].dropna().unique().tolist())
-        type_col, region_col = st.columns(2)
-        with type_col:
-            with st.popover('Type ▾', use_container_width=True):
-                selected_types = st.multiselect(
-                    'Show only these wine types', type_options,
-                    default=[], placeholder='All types', key='table_type_filter')
-        with region_col:
-            with st.popover('Region ▾', use_container_width=True):
-                selected_regions = st.multiselect(
-                    'Show only these regions', region_options,
-                    default=[], placeholder='All regions', key='table_region_filter')
-        if selected_types:
-            results = results[results['Type'].isin(selected_types)]
-        if selected_regions:
-            results = results[results['Region'].isin(selected_regions)]
-        st.caption('Type and Region filters apply immediately. Leave a selection empty to show all. '
-                   f'{len(results)} wines displayed; click column headings to sort.')
+        st.caption(f'{len(results)} wines available. Use the dropdown arrows in the Type and Region column headings to filter.')
         st.download_button('⬇ Download displayed wines (CSV)', results.to_csv(index=False).encode('utf-8'),
                            'tsawwassen_red_wines.csv', 'text/csv')
         if not results.empty:
@@ -199,19 +184,60 @@ if 'wines' in st.session_state:
             table['Stock'] = pd.to_numeric(table['Stock'], errors='coerce')
             # Compact default view keeps the product link visible on typical desktop screens.
             columns = ['Bottle', 'Wine', 'Type', 'Region', 'Price band', 'Price', 'Rating', 'Ratings', 'Stock', 'Link']
-            st.dataframe(table[columns], hide_index=True, use_container_width=True, height=720,
-                         column_config={
-                             'Bottle': st.column_config.ImageColumn('Bottle', width=52),
-                             'Wine': st.column_config.TextColumn('Wine', width='medium'),
-                             'Type': st.column_config.TextColumn('Type', width='small'),
-                             'Region': st.column_config.TextColumn('Region', width='small'),
-                             'Price band': st.column_config.TextColumn('Band', width='small'),
-                             'Price': st.column_config.NumberColumn('Price', format='$%.2f', width=76),
-                             'Rating': st.column_config.NumberColumn('Stars', format='%.1f', width=62),
-                             'Ratings': st.column_config.NumberColumn('# Reviews', format='%d', width=84),
-                             'Stock': st.column_config.NumberColumn('Stock #98', format='%.0f', width=83),
-                             'Link': st.column_config.LinkColumn('Product', display_text='View', width=76),
-                         })
+            # HTML grid provides Excel-like filtering directly in column headers.
+            # No external JavaScript, network resources, or extra dependencies.
+            records = table[columns].where(pd.notnull(table[columns]), None).to_dict('records')
+            for rec in records:
+                rec['Bottle'] = rec['Bottle'] or ''
+                rec['Stock'] = None if pd.isna(rec['Stock']) else int(rec['Stock'])
+            payload = json.dumps(records, ensure_ascii=True).replace('<', '\u003c').replace('>', '\u003e')
+            grid_html = r"""
+<style>
+#gridRoot{font:12px system-ui,Arial,sans-serif;color:#222;background:white;height:695px;display:flex;flex-direction:column}
+#gridRoot .scroll{overflow:auto;flex:1;border:1px solid #ddd;border-radius:5px}
+#gridRoot table{border-collapse:collapse;min-width:980px;width:100%;table-layout:fixed}
+#gridRoot th,#gridRoot td{border-bottom:1px solid #e8e8e8;padding:4px 5px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#gridRoot th{background:#f4f5f6;position:sticky;top:0;z-index:2;font-weight:600}
+#gridRoot tr:hover td{background:#f7faff}
+#gridRoot th button{border:0;background:transparent;cursor:pointer;font:inherit;padding:0;color:#222}
+#gridRoot th button:focus-visible,#gridRoot select:focus-visible{outline:2px solid #0067b8}
+#gridRoot th .filter{display:block;width:100%;font:11px system-ui;margin-top:3px;border:1px solid #bbb;background:white;border-radius:3px;max-width:100%}
+#gridRoot a{color:#0067b8;text-decoration:none}
+#gridRoot .num{text-align:right}
+#gridRoot img{height:31px;max-width:30px;object-fit:contain;display:block;margin:auto}
+#gridRoot .status{padding:5px;color:#555;font-size:11px}
+</style>
+<div id="gridRoot"><div class="status" id="gridCount"></div><div class="scroll"><table><colgroup>
+<col style="width:37px"><col style="width:25%"><col style="width:14%"><col style="width:14%"><col style="width:9%"><col style="width:59px"><col style="width:46px"><col style="width:61px"><col style="width:58px"><col style="width:49px">
+</colgroup><thead><tr>
+<th>Bottle</th><th><button data-sort="Wine">Wine ↕</button></th>
+<th>Type<select class="filter" id="typeFilter" aria-label="Filter Type"><option value="">All types</option></select></th>
+<th>Region<select class="filter" id="regionFilter" aria-label="Filter Region"><option value="">All regions</option></select></th>
+<th><button data-sort="Price band">Band ↕</button></th><th class="num"><button data-sort="Price">Price ↕</button></th>
+<th class="num"><button data-sort="Rating">Stars ↕</button></th><th class="num"><button data-sort="Ratings"># Reviews ↕</button></th>
+<th class="num"><button data-sort="Stock">Stock ↕</button></th><th>Link</th>
+</tr></thead><tbody id="wineRows"></tbody></table></div></div>
+<script>
+(function(){
+ const root=document.getElementById('gridRoot'), data=__DATA__;
+ const body=root.querySelector('#wineRows'), type=root.querySelector('#typeFilter'), region=root.querySelector('#regionFilter'), count=root.querySelector('#gridCount');
+ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ function fill(select,values){for(const value of [...new Set(values)].sort()){const opt=document.createElement('option');opt.value=value;opt.textContent=value;select.appendChild(opt)}}
+ fill(type,data.map(r=>r.Type));fill(region,data.map(r=>r.Region));
+ let sort='Rating',ascending=false;
+ function draw(){
+  let rows=data.filter(r=>(!type.value||r.Type===type.value)&&(!region.value||r.Region===region.value));
+  rows.sort((a,b)=>{let x=a[sort],y=b[sort];let v=(typeof x==='number'&&typeof y==='number')?x-y:String(x??'').localeCompare(String(y??''));return ascending?v:-v});
+  count.textContent=rows.length+' of '+data.length+' wines shown. Filter Type or Region in the column header; click other headers to sort.';
+  body.innerHTML=rows.map(r=>'<tr><td>'+(r.Bottle?'<img loading="lazy" src="'+esc(r.Bottle)+'" alt="Bottle">':'')+'</td><td title="'+esc(r.Wine)+'">'+esc(r.Wine)+'</td><td title="'+esc(r.Type)+'">'+esc(r.Type)+'</td><td title="'+esc(r.Region)+'">'+esc(r.Region)+'</td><td>'+esc(r['Price band'])+'</td><td class="num">$'+Number(r.Price).toFixed(2)+'</td><td class="num">'+Number(r.Rating).toFixed(1)+'</td><td class="num">'+esc(r.Ratings)+'</td><td class="num">'+esc(r.Stock??'')+'</td><td><a href="'+esc(r.Link)+'" target="_blank" rel="noopener noreferrer">View</a></td></tr>').join('');
+ }
+ type.addEventListener('change',draw);region.addEventListener('change',draw);
+ root.querySelectorAll('button[data-sort]').forEach(btn=>btn.addEventListener('click',()=>{const field=btn.dataset.sort;ascending=sort===field?!ascending:field==='Wine'||field==='Price band';sort=field;draw()}));
+ draw();
+})();
+</script>
+""".replace('__DATA__', payload)
+            components.html(grid_html, height=735, scrolling=False)
             with st.expander('Inventory verification details'):
                 st.dataframe(results[['Wine', 'SKU', 'Stock', 'Status']], hide_index=True)
 

@@ -195,8 +195,8 @@ if 'wines' in st.session_state:
 <style>
 #gridRoot{font:12px system-ui,Arial,sans-serif;color:#222;background:white;height:695px;display:flex;flex-direction:column}
 #gridRoot .scroll{overflow:auto;flex:1;border:1px solid #ddd;border-radius:5px}
-#gridRoot table{border-collapse:collapse;min-width:980px;width:100%;table-layout:fixed}
-#gridRoot th,#gridRoot td{border-bottom:1px solid #e8e8e8;padding:4px 5px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#gridRoot table{border-collapse:collapse;min-width:760px;width:100%;table-layout:fixed}
+#gridRoot th,#gridRoot td{border-bottom:1px solid #e8e8e8;padding:4px 3px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #gridRoot th{background:#f4f5f6;position:sticky;top:0;z-index:2;font-weight:600}
 #gridRoot tr:hover td{background:#f7faff}
 #gridRoot th button{border:0;background:transparent;cursor:pointer;font:inherit;padding:0;color:#222}
@@ -204,11 +204,11 @@ if 'wines' in st.session_state:
 #gridRoot th .filter{display:block;width:100%;font:11px system-ui;margin-top:3px;border:1px solid #bbb;background:white;border-radius:3px;max-width:100%}
 #gridRoot a{color:#0067b8;text-decoration:none}
 #gridRoot .num{text-align:right}
-#gridRoot img{height:31px;max-width:30px;object-fit:contain;display:block;margin:auto}
+#gridRoot img{height:29px;max-width:25px;object-fit:contain;display:block;margin:auto}
 #gridRoot .status{padding:5px;color:#555;font-size:11px}
 </style>
 <div id="gridRoot"><div class="status" id="gridCount"></div><div class="scroll"><table><colgroup>
-<col style="width:37px"><col style="width:25%"><col style="width:14%"><col style="width:14%"><col style="width:9%"><col style="width:59px"><col style="width:46px"><col style="width:61px"><col style="width:58px"><col style="width:49px">
+<col style="width:32px"><col style="width:22%"><col style="width:10%"><col style="width:10%"><col style="width:76px"><col style="width:48px"><col style="width:42px"><col style="width:53px"><col style="width:43px"><col style="width:40px">
 </colgroup><thead><tr>
 <th>Bottle</th><th><button data-sort="Wine">Wine ↕</button></th>
 <th>Type<select class="filter" id="typeFilter" aria-label="Filter Type"><option value="">All types</option></select></th>

@@ -163,7 +163,27 @@ if 'wines' in st.session_state:
         display_bands = st.multiselect('Show these price bands in the results', available_bands,
                                       default=available_bands, key='display_bands')
         results = results[results['Price band'].isin(display_bands)]
-        st.caption(f'{len(results)} wines displayed. Scroll vertically inside the table. Click column headings to sort.')
+        # Streamlit's dataframe headers sort but do not provide Excel-style
+        # dropdown filtering. Place compact, immediately applied filters above it.
+        type_options = sorted(results['Type'].dropna().unique().tolist())
+        region_options = sorted(results['Region'].dropna().unique().tolist())
+        type_col, region_col = st.columns(2)
+        with type_col:
+            with st.popover('Type ▾', use_container_width=True):
+                selected_types = st.multiselect(
+                    'Show only these wine types', type_options,
+                    default=[], placeholder='All types', key='table_type_filter')
+        with region_col:
+            with st.popover('Region ▾', use_container_width=True):
+                selected_regions = st.multiselect(
+                    'Show only these regions', region_options,
+                    default=[], placeholder='All regions', key='table_region_filter')
+        if selected_types:
+            results = results[results['Type'].isin(selected_types)]
+        if selected_regions:
+            results = results[results['Region'].isin(selected_regions)]
+        st.caption('Type and Region filters apply immediately. Leave a selection empty to show all. '
+                   f'{len(results)} wines displayed; click column headings to sort.')
         st.download_button('⬇ Download displayed wines (CSV)', results.to_csv(index=False).encode('utf-8'),
                            'tsawwassen_red_wines.csv', 'text/csv')
         if not results.empty:
@@ -178,20 +198,19 @@ if 'wines' in st.session_state:
             table['Bottle'] = table['Bottle'].map(images)
             table['Stock'] = pd.to_numeric(table['Stock'], errors='coerce')
             # Compact default view keeps the product link visible on typical desktop screens.
-            columns = ['Bottle', 'Wine', 'Type', 'Region', 'Sweetness', 'Price band', 'Price', 'Rating', 'Ratings', 'Stock', 'Link']
+            columns = ['Bottle', 'Wine', 'Type', 'Region', 'Price band', 'Price', 'Rating', 'Ratings', 'Stock', 'Link']
             st.dataframe(table[columns], hide_index=True, use_container_width=True, height=720,
                          column_config={
-                             'Bottle': st.column_config.ImageColumn('Bottle', width='small'),
+                             'Bottle': st.column_config.ImageColumn('Bottle', width=52),
                              'Wine': st.column_config.TextColumn('Wine', width='medium'),
                              'Type': st.column_config.TextColumn('Type', width='small'),
                              'Region': st.column_config.TextColumn('Region', width='small'),
-                             'Sweetness': st.column_config.TextColumn('Sweet', width='small'),
                              'Price band': st.column_config.TextColumn('Band', width='small'),
-                             'Price': st.column_config.NumberColumn('Price', format='$%.2f', width='small'),
-                             'Rating': st.column_config.NumberColumn('Stars', format='%.1f', width='small'),
-                             'Ratings': st.column_config.NumberColumn('# Ratings', format='%d', width='small'),
-                             'Stock': st.column_config.NumberColumn('Stock #98', format='%.0f', width='small'),
-                             'Link': st.column_config.LinkColumn('Product', display_text='View', width='small'),
+                             'Price': st.column_config.NumberColumn('Price', format='$%.2f', width=76),
+                             'Rating': st.column_config.NumberColumn('Stars', format='%.1f', width=62),
+                             'Ratings': st.column_config.NumberColumn('# Reviews', format='%d', width=84),
+                             'Stock': st.column_config.NumberColumn('Stock #98', format='%.0f', width=83),
+                             'Link': st.column_config.LinkColumn('Product', display_text='View', width=76),
                          })
             with st.expander('Inventory verification details'):
                 st.dataframe(results[['Wine', 'SKU', 'Stock', 'Status']], hide_index=True)

@@ -75,7 +75,7 @@ def check_stock(page, sku):
     """
     page.goto(f'{BASE}/product/{sku}', wait_until='domcontentloaded', timeout=30000)
     page.wait_for_timeout(500)
-    trigger = page.get_by_text('Where to Buy', exact=False).first
+    trigger = page.get_by_text('Where to Buy', exact=False).filter(visible=True).first
     if not trigger.count():
         return None, 'Unverified (Where to Buy unavailable)'
     trigger.click(timeout=6000)
